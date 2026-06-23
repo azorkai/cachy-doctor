@@ -1,0 +1,18 @@
+{
+    "KPlugin": {
+        "Id": "org.kde.plasma.cachydoctor",
+        "Name": "CachyOS Doctor",
+        "Name[tr]": "CachyOS Doktoru",
+        "Description": "Shows your CachyOS performance health score in the panel",
+        "Description[tr]": "CachyOS performans sağlık skorunu panelde gösterir",
+        "Icon": "speedometer",
+        "Category": "System Information",
+        "License": "MIT",
+        "Version": "0.2.0",
+        "Authors": [
+            { "Name": "cachy-doctor contributors" }
+        ]
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

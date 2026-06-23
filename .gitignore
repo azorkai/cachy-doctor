@@ -1,0 +1,8 @@
+# editor / OS noise
+*.swp
+*~
+.DS_Store
+# build artifacts
+packaging/*.pkg.tar.*
+packaging/src/
+packaging/pkg/

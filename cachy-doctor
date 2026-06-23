@@ -1,0 +1,988 @@
+#!/usr/bin/env bash
+# cachy-doctor: Are you actually using CachyOS's performance features?
+#
+# A zero-dependency health auditor for CachyOS. It scans your kernel, CPU
+# scheduler, optimized repositories, memory, filesystem, gaming stack and
+# system hygiene, then prints a score (0 to 100) with a one line fix for
+# everything that is not optimal. Read only by design: it never changes your
+# system, it only tells you what to run.
+#
+# Usage:
+#   cachy-doctor                  Pretty report (default)
+#   cachy-doctor --profile gaming Score with a gaming oriented weighting
+#   cachy-doctor --json           Machine readable output (used by the widget)
+#   cachy-doctor --score          Print only the numeric score
+#   cachy-doctor --share          Print a shareable summary block
+#   cachy-doctor --fix            Print a copy paste fix script (does not run it)
+#   cachy-doctor --watch [SEC]    Re-run continuously (default every 5s)
+#   cachy-doctor --verbose        Also show skipped checks
+#   cachy-doctor --no-color       Disable ANSI colors
+#   cachy-doctor --help           Show help
+#
+# Profiles: balanced (default), gaming, server.
+# License: MIT. Project: https://github.com/azorkai/cachy-doctor
+#
+# Note: intentionally NOT using `pipefail`. This tool pipes into early exiting
+# greps (grep -q) in many places; with pipefail the upstream process gets
+# SIGPIPE and the pipeline reports failure even on a successful match.
+set -u
+
+VERSION="0.2.0"
+SELF="$(basename "$0")"
+
+# ---------------------------------------------------------------------------
+# Flags
+# ---------------------------------------------------------------------------
+MODE="pretty"          # pretty | json | score | share | fix
+PROFILE="balanced"     # balanced | gaming | server
+WATCH=0
+WATCH_SEC=5
+VERBOSE=0
+USE_COLOR=1
+FIX_FILE=""
+[[ -t 1 ]] || USE_COLOR=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --json)      MODE="json" ;;
+    --score)     MODE="score" ;;
+    --share)     MODE="share" ;;
+    --fix)       MODE="fix"
+                 if [[ "${2:-}" =~ ^[^-] ]]; then FIX_FILE="$2"; shift; fi ;;
+    --watch)     WATCH=1
+                 if [[ "${2:-}" =~ ^[0-9]+$ ]]; then WATCH_SEC="$2"; shift; fi ;;
+    --profile)   PROFILE="${2:-balanced}"; shift ;;
+    --profile=*) PROFILE="${1#*=}" ;;
+    --verbose|-V) VERBOSE=1 ;;
+    --no-color)  USE_COLOR=0 ;;
+    -h|--help)   sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -v|--version) echo "cachy-doctor $VERSION"; exit 0 ;;
+    *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+case "$PROFILE" in
+  balanced|gaming|server) ;;
+  *) echo "Unknown profile: $PROFILE (use balanced, gaming or server)" >&2; exit 2 ;;
+esac
+
+# Colors
+if [[ $USE_COLOR -eq 1 ]]; then
+  C_RST=$'\e[0m'; C_DIM=$'\e[2m'; C_BOLD=$'\e[1m'
+  C_GRN=$'\e[32m'; C_YEL=$'\e[33m'; C_RED=$'\e[31m'; C_BLU=$'\e[34m'; C_CYN=$'\e[36m'; C_MAG=$'\e[35m'
+else
+  C_RST=''; C_DIM=''; C_BOLD=''; C_GRN=''; C_YEL=''; C_RED=''; C_BLU=''; C_CYN=''; C_MAG=''
+fi
+
+# ---------------------------------------------------------------------------
+# Check registry
+#   status: OK | WARN | FAIL | INFO | SKIP
+#   scope:  core (always scored) | gaming | server (scored only in that profile)
+#   Only OK/WARN/FAIL with effective weight > 0 contribute to the score.
+#   INFO/SKIP and out of profile checks are shown but never penalize.
+# ---------------------------------------------------------------------------
+declare -a R_CAT R_NAME R_STATUS R_MSG R_FIX R_WEIGHT R_SCOPE
+
+add() { # cat name status msg weight fix [scope]
+  R_CAT+=("$1"); R_NAME+=("$2"); R_STATUS+=("$3")
+  R_MSG+=("$4"); R_WEIGHT+=("$5"); R_FIX+=("${6:-}"); R_SCOPE+=("${7:-core}")
+}
+
+eff_weight() { # index -> effective weight under current profile
+  local i="$1" sc="${R_SCOPE[$1]}" w="${R_WEIGHT[$1]}"
+  [[ "$w" -le 0 ]] && { echo 0; return; }
+  if [[ "$sc" == "core" || "$sc" == "$PROFILE" ]]; then echo "$w"; else echo 0; fi
+}
+
+# small helpers
+has()        { command -v "$1" >/dev/null 2>&1; }
+readf()      { [[ -r "$1" ]] && tr -d '\n' < "$1" 2>/dev/null; }
+svc_active() { systemctl is-active "$1" 2>/dev/null; }
+svc_enabled(){ systemctl is-enabled "$1" 2>/dev/null; }
+pkg_inst()   { pacman -Q "$1" >/dev/null 2>&1; }
+have_cmdline(){ grep -qw "$1" /proc/cmdline 2>/dev/null; }
+
+# Cache the running kernel config once (cheap, avoids per grep SIGPIPE).
+KCONF="$(zcat /proc/config.gz 2>/dev/null)"
+kconf() { grep -q "$1" <<<"$KCONF"; }            # presence test
+kconf_val() { sed -n "s/^$1=//p" <<<"$KCONF"; }  # value of CONFIG_X
+
+# ===========================================================================
+# CATEGORY: Kernel
+# ===========================================================================
+check_kernel() {
+  local cat="Kernel" krel pv hz thp
+  krel="$(uname -r)"
+  pv="$(readf /proc/version)"
+
+  if kconf '^CONFIG_CACHY=y'; then
+    if grep -qi clang <<<"$pv"; then
+      add "$cat" "CachyOS kernel" OK "$krel (CONFIG_CACHY, clang/LTO build)" 25
+    else
+      add "$cat" "CachyOS kernel" WARN "$krel has CachyOS patches but is not a clang build" 25 \
+        "sudo pacman -S linux-cachyos linux-cachyos-headers"
+    fi
+  else
+    add "$cat" "CachyOS kernel" FAIL "$krel is a stock / non CachyOS kernel" 25 \
+      "sudo pacman -S linux-cachyos linux-cachyos-headers && reboot"
+  fi
+
+  hz="$(kconf_val CONFIG_HZ)"
+  if [[ "$hz" == "1000" ]]; then
+    add "$cat" "Tick rate (HZ)" OK "CONFIG_HZ=1000 (responsive)" 3
+  elif [[ -n "$hz" ]]; then
+    add "$cat" "Tick rate (HZ)" WARN "CONFIG_HZ=$hz (1000 is best for desktop)" 3 \
+      "Boot a linux-cachyos desktop kernel (HZ is a compile time setting)"
+  else
+    add "$cat" "Tick rate (HZ)" SKIP "kernel config not readable" 0
+  fi
+
+  if kconf '^CONFIG_PREEMPT\(_DYNAMIC\)\?=y'; then
+    add "$cat" "Preemption" OK "Full / dynamic preemption enabled" 2
+  elif kconf '^CONFIG_PREEMPT_VOLUNTARY=y'; then
+    add "$cat" "Preemption" WARN "Voluntary preemption (full preempt is better for desktop)" 2 \
+      "Boot a linux-cachyos desktop variant"
+  else
+    add "$cat" "Preemption" SKIP "could not determine preemption model" 0
+  fi
+
+  if kconf '^CONFIG_LTO_CLANG'; then
+    add "$cat" "Clang LTO" OK "Kernel built with Clang LTO" 2
+  else
+    add "$cat" "Clang LTO" INFO "No Clang LTO (expected only on CachyOS builds)" 0
+  fi
+
+  thp="$(readf /sys/kernel/mm/transparent_hugepage/enabled)"
+  if [[ "$thp" == *'[always]'* ]]; then
+    add "$cat" "Transparent HugePages" OK "THP = always" 5
+  elif [[ "$thp" == *'[madvise]'* ]]; then
+    add "$cat" "Transparent HugePages" WARN "THP = madvise (CachyOS default is always)" 5 \
+      "echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"
+  elif [[ -n "$thp" ]]; then
+    add "$cat" "Transparent HugePages" FAIL "THP = never (disabled)" 5 \
+      "echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled"
+  else
+    add "$cat" "Transparent HugePages" SKIP "THP sysfs not available" 0
+  fi
+}
+
+# ===========================================================================
+# CATEGORY: Scheduler (built in BORE/EEVDF is a valid baseline, scx is optional)
+# ===========================================================================
+check_scheduler() {
+  local cat="Scheduler" state active bore
+  state="$(readf /sys/kernel/sched_ext/state)"
+  if [[ "$state" == "enabled" ]]; then
+    active="$(readf /sys/kernel/sched_ext/root/ops)"
+    add "$cat" "Active scheduler" OK "sched_ext active: ${active:-scx scheduler}" 0
+  else
+    bore="$(readf /proc/sys/kernel/sched_bore)"
+    if [[ "$bore" == "1" ]]; then
+      add "$cat" "Active scheduler" INFO "Built in BORE scheduler" 0
+    elif [[ -n "$bore" ]]; then
+      add "$cat" "Active scheduler" INFO "BORE present but disabled (kernel.sched_bore=$bore)" 0
+    else
+      add "$cat" "Active scheduler" INFO "Built in EEVDF scheduler (no scx loaded)" 0
+    fi
+  fi
+
+  if has scxctl || has scx_loader; then
+    local got; got="$(scxctl get 2>/dev/null)"
+    # For the gaming profile a running scx scheduler is a real plus.
+    if [[ "$state" == "enabled" ]]; then
+      add "$cat" "sched-ext (gaming)" OK "scx scheduler running${got:+ ($got)}" 6 "" gaming
+    else
+      add "$cat" "sched-ext (gaming)" WARN "scx tools present but no scheduler loaded" 6 \
+        "scxctl start scx_lavd  (latency aware, good for gaming)" gaming
+    fi
+  else
+    add "$cat" "sched-ext (gaming)" INFO "scx tools not installed (optional)" 0 \
+      "sudo pacman -S scx-scheds scx-manager" gaming
+  fi
+}
+
+# ===========================================================================
+# CATEGORY: Repos
+# ===========================================================================
+cpu_max_level() {
+  local line
+  line="$(/lib/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -oE 'x86-64-v[0-9] \(supported' | grep -oE 'v[0-9]' | tr -d v | sort -n | tail -1)"
+  if [[ -n "$line" ]]; then echo "$line"; return; fi
+  local f; f="$(grep -m1 '^flags' /proc/cpuinfo)"
+  if   grep -qw avx512f <<<"$f"; then echo 4
+  elif grep -qw avx2 <<<"$f" && grep -qw bmi2 <<<"$f"; then echo 3
+  elif grep -qw sse4_2 <<<"$f"; then echo 2
+  else echo 1; fi
+}
+
+check_repos() {
+  local cat="Repos" cpumax enabled_tier
+  cpumax="$(cpu_max_level)"
+
+  mapfile -t crepos < <(grep -E '^[[:space:]]*\[cachyos' /etc/pacman.conf 2>/dev/null | tr -d '[] ')
+  if [[ ${#crepos[@]} -eq 0 ]]; then
+    add "$cat" "CachyOS repos" FAIL "No [cachyos*] repos enabled in pacman.conf" 20 \
+      "Run the CachyOS repo setup, or add cachyos repos above [core]"
+  else
+    enabled_tier="$(printf '%s\n' "${crepos[@]}" | grep -oE 'v[0-9]' | tr -d v | sort -n | tail -1)"
+    enabled_tier="${enabled_tier:-1}"
+    if [[ "$enabled_tier" -eq "$cpumax" ]]; then
+      add "$cat" "Repo tier vs CPU" OK "CPU supports v$cpumax, v$enabled_tier repos enabled (match)" 20
+    elif [[ "$enabled_tier" -lt "$cpumax" ]]; then
+      add "$cat" "Repo tier vs CPU" WARN "CPU supports v$cpumax but only v$enabled_tier repos enabled" 20 \
+        "Switch to v$cpumax repos in /etc/pacman.conf, then sudo pacman -Syu"
+    else
+      add "$cat" "Repo tier vs CPU" FAIL "v$enabled_tier repos enabled but CPU max is v$cpumax (mismatch)" 20 \
+        "Fix /etc/pacman.conf to v$cpumax and sudo pacman -Syyu"
+    fi
+  fi
+
+  local order
+  order="$(awk '/^\[cachyos/{c=NR} /^\[core\]/{print (c && c<NR)?"ok":"bad"; exit}' /etc/pacman.conf 2>/dev/null)"
+  if [[ "$order" == "ok" ]]; then
+    add "$cat" "Repo priority order" OK "cachyos repos sit above [core] / [extra]" 10
+  elif [[ "$order" == "bad" ]]; then
+    add "$cat" "Repo priority order" FAIL "[core] is above cachyos, stock packages win" 10 \
+      "Move cachyos repo sections above [core] in /etc/pacman.conf"
+  else
+    add "$cat" "Repo priority order" SKIP "could not determine repo order" 0
+  fi
+
+  if has pacman && has comm; then
+    local total opt=0 r c
+    total="$(pacman -Qq 2>/dev/null | wc -l)"
+    for r in "${crepos[@]}"; do
+      c="$(comm -12 \
+            <(pacman -Sl "$r" 2>/dev/null | awk '{print $2}' | sort -u) \
+            <(pacman -Qq 2>/dev/null | sort -u) | wc -l)"
+      opt=$((opt + c))
+    done
+    if [[ "$total" -gt 0 ]]; then
+      local pct=$(( opt * 100 / total ))
+      add "$cat" "Optimized packages" INFO "$opt/$total installed pkgs from cachyos repos (~${pct}%)" 0
+    fi
+  fi
+
+  local ml age servers
+  ml="/etc/pacman.d/cachyos-mirrorlist"
+  if [[ -f "$ml" ]]; then
+    age=$(( ( $(date +%s) - $(stat -c %Y "$ml") ) / 86400 ))
+    servers="$(grep -cE '^[[:space:]]*Server' "$ml")"
+    if [[ "$age" -le 21 && "$servers" -gt 0 ]]; then
+      add "$cat" "Mirror freshness" OK "ranked ${age}d ago, $servers active mirrors" 3
+    else
+      add "$cat" "Mirror freshness" WARN "mirrorlist ${age}d old ($servers active)" 3 \
+        "sudo cachyos-rate-mirrors"
+    fi
+  fi
+}
+
+# ===========================================================================
+# CATEGORY: Tuning
+# ===========================================================================
+check_tuning() {
+  local cat="Tuning"
+
+  if pkg_inst cachyos-settings; then
+    add "$cat" "cachyos-settings" OK "installed ($(pacman -Q cachyos-settings | awk '{print $2}'))" 15
+  else
+    add "$cat" "cachyos-settings" FAIL "cachyos-settings not installed" 15 \
+      "sudo pacman -S cachyos-settings && sudo sysctl --system"
+  fi
+
+  if has zramctl && zramctl --noheadings 2>/dev/null | grep -q '^/dev/zram'; then
+    add "$cat" "zram swap" OK "zram active as swap" 10
+  elif swapon --show 2>/dev/null | grep -q zram; then
+    add "$cat" "zram swap" OK "zram active as swap" 10
+  else
+    add "$cat" "zram swap" WARN "no zram swap detected" 10 \
+      "sudo systemctl restart systemd-zram-setup@zram0.service"
+  fi
+
+  local sw; sw="$(readf /proc/sys/vm/swappiness)"
+  if [[ -n "$sw" ]]; then
+    if [[ "$sw" -ge 100 ]]; then
+      add "$cat" "vm.swappiness" OK "swappiness=$sw" 3
+    else
+      add "$cat" "vm.swappiness" WARN "swappiness=$sw (CachyOS uses 100 to 150 with zram)" 3 \
+        "sudo sysctl -w vm.swappiness=150"
+    fi
+  fi
+
+  local vc; vc="$(readf /proc/sys/vm/vfs_cache_pressure)"
+  if [[ -n "$vc" ]]; then
+    if [[ "$vc" -le 50 ]]; then
+      add "$cat" "vfs_cache_pressure" OK "vfs_cache_pressure=$vc" 2
+    else
+      add "$cat" "vfs_cache_pressure" WARN "vfs_cache_pressure=$vc (CachyOS uses 50)" 2 \
+        "sudo sysctl -w vm.vfs_cache_pressure=50"
+    fi
+  fi
+
+  local dev base rot active want bad=0 checked=0
+  for dev in /sys/block/nvme* /sys/block/sd* /sys/block/mmcblk*; do
+    [[ -e "$dev/queue/scheduler" ]] || continue
+    base="$(basename "$dev")"
+    [[ "$base" == loop* || "$base" == zram* ]] && continue
+    active="$(grep -oE '\[[a-z-]+\]' "$dev/queue/scheduler" | tr -d '[]')"
+    rot="$(readf "$dev/queue/rotational")"
+    if   [[ "$base" == nvme* ]]; then want="kyber"
+    elif [[ "$rot" == "1" ]];    then want="bfq"
+    else                              want="mq-deadline"; fi
+    checked=$((checked+1))
+    [[ "$active" != "$want" ]] && bad=$((bad+1))
+  done
+  if [[ "$checked" -gt 0 ]]; then
+    if [[ "$bad" -eq 0 ]]; then
+      add "$cat" "I/O schedulers" OK "all $checked disks match CachyOS defaults" 5
+    else
+      add "$cat" "I/O schedulers" WARN "$bad/$checked disks not on the recommended scheduler" 5 \
+        "Reinstall cachyos-settings and sudo udevadm trigger (nvme=kyber, ssd=mq-deadline, hdd=bfq)"
+    fi
+  fi
+
+  local drv gov
+  drv="$(readf /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver)"
+  gov="$(readf /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+  if [[ -n "$gov" ]]; then
+    if [[ "$drv" == *pstate-epp* ]]; then
+      add "$cat" "CPU governor" OK "$gov via $drv (epp managed)" 3
+    elif [[ "$gov" == "performance" || "$gov" == "schedutil" ]]; then
+      add "$cat" "CPU governor" OK "$gov ($drv)" 3
+    else
+      add "$cat" "CPU governor" WARN "$gov ($drv), schedutil or performance preferred" 3 \
+        "Use power-profiles-daemon, or set governor to schedutil"
+    fi
+  fi
+
+  if [[ "$(svc_active ananicy-cpp)" == "active" ]]; then
+    add "$cat" "ananicy-cpp" OK "active (auto nice / ioclass)" 8
+  elif pkg_inst ananicy-cpp; then
+    add "$cat" "ananicy-cpp" WARN "installed but not active" 8 \
+      "sudo systemctl enable --now ananicy-cpp"
+  else
+    add "$cat" "ananicy-cpp" WARN "ananicy-cpp not installed" 8 \
+      "sudo pacman -S ananicy-cpp cachyos-ananicy-rules && sudo systemctl enable --now ananicy-cpp"
+  fi
+
+  if [[ "$(svc_active systemd-oomd)" == "active" ]]; then
+    add "$cat" "systemd-oomd" OK "active (OOM protection)" 3
+  elif [[ "$(svc_active earlyoom)" == "active" ]]; then
+    add "$cat" "OOM handler" OK "earlyoom active (alternative to oomd)" 3
+  else
+    add "$cat" "systemd-oomd" WARN "no userspace OOM handler active" 3 \
+      "sudo systemctl enable --now systemd-oomd"
+  fi
+
+  if [[ "$(svc_active power-profiles-daemon)" == "active" ]]; then
+    add "$cat" "power-profiles-daemon" OK "active" 2
+  elif [[ "$(svc_active tuned)" == "active" ]]; then
+    add "$cat" "power management" OK "tuned active (alternative to PPD)" 2
+  else
+    add "$cat" "power-profiles-daemon" INFO "no power profile daemon active (optional)" 0 \
+      "sudo systemctl enable --now power-profiles-daemon"
+  fi
+
+  local mmc; mmc="$(readf /proc/sys/vm/max_map_count)"
+  if [[ -n "$mmc" ]]; then
+    if [[ "$mmc" -ge 1048576 ]]; then
+      add "$cat" "vm.max_map_count" INFO "max_map_count=$mmc (good for gaming)" 0
+    else
+      add "$cat" "vm.max_map_count" WARN "max_map_count=$mmc (low, 1048576+ recommended)" 2 \
+        "sudo sysctl -w vm.max_map_count=1048576"
+    fi
+  fi
+}
+
+# ===========================================================================
+# CATEGORY: Memory / Filesystem
+# ===========================================================================
+mnt_opts()   { findmnt -no OPTIONS "$1" 2>/dev/null || awk -v m="$1" '$2==m{print $4}' /proc/mounts; }
+mnt_fstype() { findmnt -no FSTYPE  "$1" 2>/dev/null || awk -v m="$1" '$2==m{print $3}' /proc/mounts; }
+has_ssd() {
+  local d
+  for d in /sys/block/sd* /sys/block/nvme* /sys/block/mmcblk*; do
+    [[ -e "$d/queue/rotational" ]] || continue
+    [[ "$(readf "$d/queue/rotational")" == "0" ]] && return 0
+  done
+  return 1
+}
+
+check_filesystem() {
+  local cat="Memory/FS"
+
+  # Btrfs root mount tuning (gated on btrfs)
+  local rootfs ropts
+  rootfs="$(mnt_fstype /)"
+  if [[ "$rootfs" == "btrfs" ]]; then
+    ropts="$(mnt_opts /)"
+    if [[ "$ropts" == *compress=zstd* || "$ropts" == *compress-force=zstd* ]]; then
+      add "$cat" "Btrfs compression" OK "root mounted with $(grep -oE 'compress[^,]*' <<<"$ropts" | head -1)" 6
+    else
+      add "$cat" "Btrfs compression" WARN "root btrfs has no zstd compression" 6 \
+        "Add compress=zstd:1 to / in /etc/fstab, remount, then: sudo btrfs filesystem defragment -r -czstd /"
+    fi
+    if [[ "$ropts" == *noatime* ]]; then
+      add "$cat" "Btrfs noatime" OK "noatime set on root" 3
+    else
+      add "$cat" "Btrfs noatime" WARN "root not mounted noatime (extra write traffic)" 3 \
+        "Add noatime to the / options in /etc/fstab and remount"
+    fi
+    local extras=""
+    [[ "$ropts" == *space_cache=v2* ]] || extras="space_cache=v2 "
+    [[ "$ropts" == *discard=async* ]] || extras+="discard=async"
+    if [[ -z "$extras" ]]; then
+      add "$cat" "Btrfs extras" OK "space_cache=v2 + discard=async" 2
+    else
+      add "$cat" "Btrfs extras" WARN "missing: ${extras% }" 2 \
+        "Add space_cache=v2,discard=async to / in /etc/fstab and remount"
+    fi
+  else
+    add "$cat" "Root filesystem" INFO "root is $rootfs (btrfs checks skipped)" 0
+  fi
+
+  # /home compression when it is a separate btrfs mount
+  if [[ "$(mnt_fstype /home)" == "btrfs" ]]; then
+    local hopts; hopts="$(mnt_opts /home)"
+    if [[ "$hopts" == *compress=zstd* || "$hopts" == *compress-force=zstd* ]]; then
+      add "$cat" "/home compression" OK "/home btrfs uses zstd" 2
+    else
+      add "$cat" "/home compression" WARN "/home btrfs has no zstd compression" 2 \
+        "Add compress=zstd:1 to the /home line in /etc/fstab and remount"
+    fi
+  fi
+
+  # tmpfs on /tmp
+  if [[ "$(mnt_fstype /tmp)" == "tmpfs" ]]; then
+    add "$cat" "/tmp on tmpfs" OK "/tmp is RAM backed (tmpfs)" 2
+  else
+    add "$cat" "/tmp on tmpfs" WARN "/tmp is on disk ($(mnt_fstype /tmp))" 2 \
+      "Add: tmpfs /tmp tmpfs defaults,noatime,mode=1777 0 0  to /etc/fstab"
+  fi
+
+  # fstrim.timer (gated on having an SSD; informational if discard=async already runs)
+  if has_ssd; then
+    local te; te="$(svc_enabled fstrim.timer)"
+    if [[ "$te" == "enabled" ]]; then
+      add "$cat" "fstrim.timer" OK "periodic TRIM enabled" 2
+    elif [[ "$(mnt_opts /)" == *discard=async* ]]; then
+      add "$cat" "fstrim.timer" INFO "off, but discard=async already trims continuously" 0
+    else
+      add "$cat" "fstrim.timer" WARN "periodic TRIM not enabled on SSD" 2 \
+        "sudo systemctl enable --now fstrim.timer"
+    fi
+  fi
+
+  # zswap must be OFF when zram swap is used
+  if grep -q '/dev/zram' /proc/swaps 2>/dev/null; then
+    local zs; zs="$(readf /sys/module/zswap/parameters/enabled)"
+    if [[ "$zs" == "N" || -z "$zs" ]]; then
+      add "$cat" "zswap vs zram" OK "zswap off (zram in use)" 3
+    else
+      add "$cat" "zswap vs zram" WARN "zswap on while zram is used (redundant layers)" 3 \
+        "Add zswap.enabled=0 to the kernel cmdline"
+    fi
+  fi
+
+  # THP shrinker (kernel >= 6.12)
+  local mpn_path=/sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none
+  if [[ -r "$mpn_path" ]]; then
+    local mpn; mpn="$(readf "$mpn_path")"
+    if [[ "$mpn" == "409" ]]; then
+      add "$cat" "THP shrinker" OK "max_ptes_none=409 (CachyOS default)" 3
+    else
+      add "$cat" "THP shrinker" WARN "max_ptes_none=$mpn (CachyOS uses 409)" 3 \
+        "echo 409 | sudo tee $mpn_path  (or reapply: sudo systemd-tmpfiles --create)"
+    fi
+  fi
+
+  # vm dirty bytes (check the _bytes variants; _ratio reads 0 when bytes are set)
+  local db; db="$(readf /proc/sys/vm/dirty_bytes)"
+  if [[ -n "$db" && "$db" != "0" ]]; then
+    add "$cat" "vm.dirty_bytes" OK "writeback by bytes ($(( db / 1048576 ))MiB)" 2
+  elif [[ -n "$db" ]]; then
+    add "$cat" "vm.dirty_bytes" WARN "dirty_bytes=0 (using ratio defaults, CachyOS sets 256MiB)" 2 \
+      "sudo sysctl -w vm.dirty_bytes=268435456 vm.dirty_background_bytes=67108864"
+  fi
+
+  # vm.page-cluster (0 ideal for zram)
+  local pc; pc="$(readf /proc/sys/vm/page-cluster)"
+  if [[ -n "$pc" ]]; then
+    if [[ "$pc" == "0" ]]; then
+      add "$cat" "vm.page-cluster" OK "page-cluster=0 (ideal for zram)" 2
+    else
+      add "$cat" "vm.page-cluster" WARN "page-cluster=$pc (0 is best with zram)" 2 \
+        "sudo sysctl -w vm.page-cluster=0"
+    fi
+  fi
+
+  # vm.compaction_proactiveness (0 reduces latency spikes; kernel default on cachyos)
+  local cp; cp="$(readf /proc/sys/vm/compaction_proactiveness)"
+  if [[ -n "$cp" ]]; then
+    if [[ "$cp" == "0" ]]; then
+      add "$cat" "compaction_proactiveness" OK "compaction_proactiveness=0" 1
+    else
+      add "$cat" "compaction_proactiveness" INFO "compaction_proactiveness=$cp (0 favours latency)" 0 \
+        "sudo sysctl -w vm.compaction_proactiveness=0"
+    fi
+  fi
+
+  # KSM (informational: only useful for VM hosts)
+  local ksm; ksm="$(readf /sys/kernel/mm/ksm/run)"
+  [[ -n "$ksm" ]] && add "$cat" "KSM" INFO "ksm run=$ksm (only worth enabling for many VMs)" 0
+}
+
+# ===========================================================================
+# CATEGORY: Gaming / GPU   (mostly scope=gaming, GPU is vendor gated)
+# ===========================================================================
+check_gaming() {
+  local cat="Gaming"
+
+  # gamemode / gamescope / mangohud
+  if pkg_inst gamemode || has gamemoded; then
+    add "$cat" "gamemode" OK "gamemode installed" 4 "" gaming
+    # gamemode and ananicy-cpp both renice processes and can fight
+    if [[ "$(svc_active ananicy-cpp)" == "active" ]]; then
+      add "$cat" "gamemode vs ananicy" WARN "gamemode + ananicy-cpp both renice (conflict)" 3 \
+        "While gaming: sudo systemctl stop ananicy-cpp" gaming
+    fi
+  else
+    add "$cat" "gamemode" WARN "gamemode not installed" 4 \
+      "sudo pacman -S cachyos-gaming-meta cachyos-gaming-applications" gaming
+  fi
+  if pkg_inst mangohud || has mangohud; then
+    add "$cat" "MangoHud" OK "MangoHud installed (perf overlay)" 2 "" gaming
+  else
+    add "$cat" "MangoHud" INFO "MangoHud not installed (optional overlay)" 0 \
+      "sudo pacman -S mangohud lib32-mangohud goverlay" gaming
+  fi
+
+  # ntsync (modern Wine/Proton sync primitive)
+  if [[ -c /dev/ntsync ]]; then
+    add "$cat" "ntsync" OK "/dev/ntsync present (modern Wine sync)" 5 "" gaming
+  elif kconf '^CONFIG_NTSYNC'; then
+    add "$cat" "ntsync" WARN "ntsync built but module not loaded" 5 \
+      "sudo modprobe ntsync && echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf" gaming
+  else
+    add "$cat" "ntsync" INFO "ntsync not available on this kernel" 0 "" gaming
+  fi
+
+  # split lock mitigation (off helps some games; small local DoS tradeoff)
+  local sl; sl="$(readf /proc/sys/kernel/split_lock_mitigate)"
+  if [[ -n "$sl" ]]; then
+    if [[ "$sl" == "0" ]]; then
+      add "$cat" "split_lock_mitigate" OK "disabled (better for gaming)" 3 "" gaming
+    else
+      add "$cat" "split_lock_mitigate" WARN "enabled (can cause stutter in some games)" 3 \
+        "echo 'kernel.split_lock_mitigate=0' | sudo tee /etc/sysctl.d/99-splitlock.conf && sudo sysctl --system" gaming
+    fi
+  fi
+
+  # GPU drivers, vendor gated
+  local gpuline vendor
+  gpuline="$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' | head -1)"
+  if [[ "$gpuline" == *'[1002:'* ]]; then vendor="amd"
+  elif [[ "$gpuline" == *'[8086:'* ]]; then vendor="intel"
+  elif [[ "$gpuline" == *'[10de:'* ]]; then vendor="nvidia"
+  else vendor=""; fi
+
+  case "$vendor" in
+    amd)
+      if pkg_inst vulkan-radeon && pkg_inst lib32-vulkan-radeon; then
+        add "$cat" "AMD Vulkan (RADV)" OK "vulkan-radeon + lib32 installed" 5 "" gaming
+      else
+        add "$cat" "AMD Vulkan (RADV)" WARN "missing vulkan-radeon or its lib32 (breaks Proton)" 5 \
+          "sudo pacman -S vulkan-radeon lib32-vulkan-radeon" gaming
+      fi ;;
+    intel)
+      if pkg_inst vulkan-intel && pkg_inst lib32-vulkan-intel; then
+        add "$cat" "Intel Vulkan" OK "vulkan-intel + lib32 installed" 5 "" gaming
+      else
+        add "$cat" "Intel Vulkan" WARN "missing vulkan-intel or its lib32" 5 \
+          "sudo pacman -S vulkan-intel lib32-vulkan-intel" gaming
+      fi ;;
+    nvidia)
+      if lsmod 2>/dev/null | grep -q '^nvidia'; then
+        if pkg_inst lib32-nvidia-utils; then
+          add "$cat" "NVIDIA driver" OK "proprietary driver loaded + lib32-nvidia-utils" 5 "" gaming
+        else
+          add "$cat" "NVIDIA driver" WARN "driver loaded but lib32-nvidia-utils missing (Proton needs it)" 5 \
+            "sudo pacman -S lib32-nvidia-utils" gaming
+        fi
+      elif lsmod 2>/dev/null | grep -q nouveau; then
+        add "$cat" "NVIDIA driver" WARN "nouveau in use (poor for gaming)" 5 \
+          "sudo pacman -S nvidia-open-dkms nvidia-utils lib32-nvidia-utils" gaming
+      else
+        add "$cat" "NVIDIA driver" WARN "no NVIDIA kernel module loaded" 5 \
+          "sudo pacman -S nvidia-open-dkms nvidia-utils lib32-nvidia-utils" gaming
+      fi ;;
+    *)
+      add "$cat" "GPU driver" INFO "GPU vendor not detected" 0 ;;
+  esac
+
+  # optimized Proton (informational)
+  if pacman -Qq 2>/dev/null | grep -q '^proton-cachyos'; then
+    add "$cat" "proton-cachyos" INFO "optimized Proton installed" 0 "" gaming
+  else
+    add "$cat" "proton-cachyos" INFO "proton-cachyos not installed (optional)" 0 \
+      "sudo pacman -S proton-cachyos-slr" gaming
+  fi
+
+  # CPU mitigations: report only, never recommend disabling
+  if have_cmdline "mitigations=off"; then
+    add "$cat" "CPU mitigations" INFO "disabled via cmdline (more FPS, less secure)" 0
+  else
+    add "$cat" "CPU mitigations" INFO "enabled (default, recommended)" 0
+  fi
+}
+
+# ===========================================================================
+# CATEGORY: Hygiene / Boot / Network
+# ===========================================================================
+check_hygiene() {
+  local cat="Hygiene"
+
+  # CPU microcode (vendor gated). Proof of early load via the kernel journal,
+  # which works even with UKI / Limine where there is no /boot/*ucode*.img.
+  local vendor_id ucpkg
+  vendor_id="$(grep -m1 vendor_id /proc/cpuinfo | awk '{print $3}')"
+  if [[ "$vendor_id" == "AuthenticAMD" ]]; then ucpkg="amd-ucode"
+  elif [[ "$vendor_id" == "GenuineIntel" ]]; then ucpkg="intel-ucode"; else ucpkg=""; fi
+  if [[ -n "$ucpkg" ]]; then
+    local early; early="$(journalctl -b -k 2>/dev/null | grep -m1 -i 'microcode.*[Uu]pdated early')"
+    if [[ -n "$early" ]]; then
+      add "$cat" "CPU microcode" OK "$ucpkg applied early at boot" 5
+    elif pkg_inst "$ucpkg"; then
+      add "$cat" "CPU microcode" OK "$ucpkg installed" 5
+    else
+      add "$cat" "CPU microcode" FAIL "$ucpkg not installed" 5 \
+        "sudo pacman -S $ucpkg && sudo mkinitcpio -P && reboot"
+    fi
+  fi
+
+  # Fallback kernel (CachyOS recommends keeping an LTS alongside the main one)
+  local nkern
+  nkern="$(pacman -Qq 2>/dev/null | grep -cE '^linux(-cachyos)?(-lts|-zen|-hardened|-rt-bore|-eevdf|-server)?$')"
+  if [[ "$nkern" -ge 2 ]]; then
+    add "$cat" "Fallback kernel" OK "$nkern kernels installed (recovery option present)" 3
+  else
+    add "$cat" "Fallback kernel" WARN "only one kernel installed (no fallback)" 3 \
+      "sudo pacman -S linux-cachyos-lts linux-cachyos-lts-headers"
+  fi
+
+  # nmi watchdog off (CachyOS perf default)
+  local nw; nw="$(readf /proc/sys/kernel/nmi_watchdog)"
+  if [[ -n "$nw" ]]; then
+    if [[ "$nw" == "0" ]]; then
+      add "$cat" "NMI watchdog" OK "disabled (CachyOS default)" 2
+    else
+      add "$cat" "NMI watchdog" WARN "nmi_watchdog=$nw (CachyOS disables it)" 2 \
+        "echo 'kernel.nmi_watchdog=0' | sudo tee /etc/sysctl.d/99-nowatchdog.conf && sudo sysctl --system"
+    fi
+  fi
+
+  # failed systemd units
+  local failed; failed="$(systemctl --failed --no-legend 2>/dev/null | grep -c .)"
+  if [[ "$failed" -eq 0 ]]; then
+    add "$cat" "Failed units" OK "no failed systemd units" 3
+  else
+    add "$cat" "Failed units" WARN "$failed failed systemd unit(s)" 3 \
+      "systemctl --failed   then inspect with: journalctl -u <unit> -b"
+  fi
+
+  # pending .pacnew / .pacsave
+  local pacnew; pacnew="$(find /etc -name '*.pacnew' -o -name '*.pacsave' 2>/dev/null | grep -c .)"
+  if [[ "$pacnew" -eq 0 ]]; then
+    add "$cat" "Config merges" OK "no pending .pacnew/.pacsave" 3
+  else
+    add "$cat" "Config merges" WARN "$pacnew unmerged .pacnew/.pacsave file(s)" 3 \
+      "sudo DIFFPROG=meld pacdiff   (needs pacman-contrib)"
+  fi
+
+  # orphan packages (info, never auto remove)
+  local orphans; orphans="$(pacman -Qtdq 2>/dev/null | grep -c .)"
+  [[ -n "$orphans" ]] && add "$cat" "Orphan packages" INFO "$orphans orphan(s) (review before removing)" 0 \
+    "pacman -Qtdq | sudo pacman -Rns -   (review the list first)"
+
+  # journald cap + persistence (info)
+  if [[ -d /var/log/journal ]]; then
+    local du; du="$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMG]' | head -1)"
+    add "$cat" "Journal" INFO "persistent${du:+, using $du}" 0
+  else
+    add "$cat" "Journal" INFO "volatile journal (not persistent)" 0
+  fi
+
+  # boot time, judged on graphical.target (async services inflate blame totals)
+  local gt; gt="$(systemd-analyze 2>/dev/null | grep -oE 'graphical.target reached after [0-9.]+s' | grep -oE '[0-9.]+s')"
+  [[ -z "$gt" ]] && gt="$(systemd-analyze time 2>/dev/null | grep -oE 'userspace[) ]*=?[0-9.]+s' | grep -oE '[0-9.]+s' | tail -1)"
+  [[ -n "$gt" ]] && add "$cat" "Boot time" INFO "userspace ready in $gt" 0
+
+  # TCP congestion control (info: CachyOS ships cubic, BBR is opt in)
+  local cc; cc="$(readf /proc/sys/net/ipv4/tcp_congestion_control)"
+  if [[ -n "$cc" ]]; then
+    if [[ "$cc" == "bbr" ]]; then
+      add "$cat" "TCP congestion" INFO "bbr active" 0
+    elif grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+      add "$cat" "TCP congestion" INFO "$cc (stock default; bbr available)" 0 \
+        "printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' | sudo tee /etc/sysctl.d/99-bbr.conf && sudo sysctl --system"
+    else
+      add "$cat" "TCP congestion" INFO "$cc" 0
+    fi
+  fi
+
+  # bootloader (info: systemd-boot, GRUB and Limine are all supported)
+  if has bootctl && bootctl status >/dev/null 2>&1; then
+    local bl; bl="$(bootctl status 2>/dev/null | grep -m1 -i 'product:' | sed 's/.*: *//')"
+    [[ -n "$bl" ]] && add "$cat" "Bootloader" INFO "$bl" 0
+  fi
+}
+
+# ===========================================================================
+# Engine: run, score, output
+# ===========================================================================
+run_all_checks() {
+  R_CAT=(); R_NAME=(); R_STATUS=(); R_MSG=(); R_FIX=(); R_WEIGHT=(); R_SCOPE=()
+  check_kernel
+  check_scheduler
+  check_repos
+  check_tuning
+  check_filesystem
+  check_gaming
+  check_hygiene
+}
+
+# Globals filled by compute_score
+SCORE=0; GRADE=""; N_OK=0; N_WARN=0; N_FAIL=0; N_INFO=0; N_SKIP=0
+declare -A CAT_GOT CAT_TOT
+CAT_ORDER=()
+
+compute_score() {
+  SCORE=0; GRADE=""; N_OK=0; N_WARN=0; N_FAIL=0; N_INFO=0; N_SKIP=0
+  CAT_GOT=(); CAT_TOT=(); CAT_ORDER=()
+  local i w cat tot=0 got=0
+  for i in "${!R_NAME[@]}"; do
+    cat="${R_CAT[$i]}"
+    if [[ -z "${CAT_TOT[$cat]+x}" ]]; then CAT_ORDER+=("$cat"); CAT_TOT[$cat]=0; CAT_GOT[$cat]=0; fi
+    case "${R_STATUS[$i]}" in
+      OK) N_OK=$((N_OK+1)) ;; WARN) N_WARN=$((N_WARN+1)) ;; FAIL) N_FAIL=$((N_FAIL+1)) ;;
+      INFO) N_INFO=$((N_INFO+1)) ;; SKIP) N_SKIP=$((N_SKIP+1)) ;;
+    esac
+    w="$(eff_weight "$i")"
+    [[ "$w" -gt 0 ]] || continue
+    tot=$((tot + w)); CAT_TOT[$cat]=$(( CAT_TOT[$cat] + w ))
+    local pts=0
+    case "${R_STATUS[$i]}" in OK) pts=$((w*100)) ;; WARN) pts=$((w*50)) ;; FAIL) pts=0 ;; esac
+    got=$((got + pts)); CAT_GOT[$cat]=$(( CAT_GOT[$cat] + pts ))
+  done
+  [[ "$tot" -gt 0 ]] && SCORE=$(( got / tot ))
+  if   [[ "$SCORE" -ge 90 ]]; then GRADE="Excellent"
+  elif [[ "$SCORE" -ge 75 ]]; then GRADE="Good"
+  elif [[ "$SCORE" -ge 50 ]]; then GRADE="Fair"
+  else GRADE="Needs work"; fi
+}
+
+cat_score() { # category -> percentage or "n/a"
+  local c="$1"
+  if [[ "${CAT_TOT[$c]:-0}" -gt 0 ]]; then echo $(( CAT_GOT[$c] / CAT_TOT[$c] )); else echo "n/a"; fi
+}
+
+score_color() {
+  local s="$1"
+  if   [[ "$s" -ge 75 ]]; then printf '%s' "$C_GRN"
+  elif [[ "$s" -ge 50 ]]; then printf '%s' "$C_YEL"
+  else printf '%s' "$C_RED"; fi
+}
+
+# --- history / trend -------------------------------------------------------
+HIST_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/cachy-doctor"
+HIST_FILE="$HIST_DIR/history.tsv"
+DELTA=""
+read_delta() {
+  [[ -f "$HIST_FILE" ]] || return
+  local last
+  last="$(awk -F'\t' -v p="$PROFILE" '$2==p{v=$3} END{print v}' "$HIST_FILE")"
+  if [[ -n "$last" ]]; then
+    local d=$(( SCORE - last ))
+    if   [[ "$d" -gt 0 ]]; then DELTA="+$d"
+    elif [[ "$d" -lt 0 ]]; then DELTA="$d"
+    else DELTA="0"; fi
+  fi
+}
+write_history() {
+  mkdir -p "$HIST_DIR" 2>/dev/null || return
+  printf '%s\t%s\t%s\n' "$(date +%s)" "$PROFILE" "$SCORE" >> "$HIST_FILE"
+  # keep last 200 lines
+  tail -n 200 "$HIST_FILE" > "$HIST_FILE.tmp" 2>/dev/null && mv "$HIST_FILE.tmp" "$HIST_FILE"
+}
+
+# --- output: score ---------------------------------------------------------
+out_score() { echo "$SCORE"; }
+
+# --- output: json ----------------------------------------------------------
+json_escape() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '%s' "$s"; }
+out_json() {
+  printf '{\n'
+  printf '  "version": "%s",\n' "$VERSION"
+  printf '  "profile": "%s",\n' "$PROFILE"
+  printf '  "score": %d,\n' "$SCORE"
+  printf '  "grade": "%s",\n' "$GRADE"
+  printf '  "counts": {"ok": %d, "warn": %d, "fail": %d, "info": %d, "skip": %d},\n' \
+    "$N_OK" "$N_WARN" "$N_FAIL" "$N_INFO" "$N_SKIP"
+  printf '  "categories": {'
+  local first=1 c
+  for c in "${CAT_ORDER[@]}"; do
+    [[ $first -eq 1 ]] || printf ', '; first=0
+    printf '"%s": "%s"' "$(json_escape "$c")" "$(cat_score "$c")"
+  done
+  printf '},\n'
+  printf '  "checks": [\n'
+  local i last=$(( ${#R_NAME[@]} - 1 ))
+  for i in "${!R_NAME[@]}"; do
+    printf '    {"category": "%s", "name": "%s", "status": "%s", "scope": "%s", "message": "%s", "fix": "%s"}' \
+      "$(json_escape "${R_CAT[$i]}")" "$(json_escape "${R_NAME[$i]}")" "${R_STATUS[$i]}" \
+      "${R_SCOPE[$i]}" "$(json_escape "${R_MSG[$i]}")" "$(json_escape "${R_FIX[$i]}")"
+    [[ "$i" -lt "$last" ]] && printf ','
+    printf '\n'
+  done
+  printf '  ]\n}\n'
+}
+
+# --- output: fix script ----------------------------------------------------
+# Make a fix suggestion safe to keep in a runnable file: turn a trailing
+# "(note)" into an inline "# note", and comment out lines that are manual
+# instructions (they start with a prose verb) rather than shell commands.
+fix_to_shell() {
+  local line="$1" first
+  line="$(sed -E 's/[[:space:]]*\(([^)]*)\)[[:space:]]*$/  # \1/' <<<"$line")"
+  first="${line%% *}"
+  case "$first" in
+    Add|Boot|Move|Switch|Use|While|Reinstall|Run|Fix|Edit) line="# $line" ;;
+  esac
+  printf '%s' "$line"
+}
+out_fix() {
+  local i out=()
+  out+=("#!/usr/bin/env bash")
+  out+=("# Fix plan generated by cachy-doctor $VERSION (profile: $PROFILE).")
+  out+=("# REVIEW every line before running. cachy-doctor changed nothing itself.")
+  out+=("# Lines starting with '#' are manual steps, not auto runnable commands.")
+  out+=("")
+  local seen="" any=0
+  for i in "${!R_NAME[@]}"; do
+    case "${R_STATUS[$i]}" in WARN|FAIL) ;; *) continue ;; esac
+    [[ "$(eff_weight "$i")" -gt 0 ]] || continue
+    [[ -n "${R_FIX[$i]}" ]] || continue
+    case "$seen" in *"|${R_FIX[$i]}|"*) continue ;; esac
+    seen="$seen|${R_FIX[$i]}|"; any=1
+    out+=("# [${R_CAT[$i]}] ${R_NAME[$i]}: ${R_MSG[$i]}")
+    out+=("$(fix_to_shell "${R_FIX[$i]}")")
+    out+=("")
+  done
+  [[ $any -eq 0 ]] && out+=("# Nothing to fix for the $PROFILE profile. Nice work.")
+  if [[ -n "$FIX_FILE" ]]; then
+    printf '%s\n' "${out[@]}" > "$FIX_FILE"
+    chmod +x "$FIX_FILE" 2>/dev/null
+    echo "Wrote fix plan to $FIX_FILE. Review it, then run the parts you want."
+  else
+    printf '%s\n' "${out[@]}"
+  fi
+}
+
+# --- output: share ---------------------------------------------------------
+out_share() {
+  local c parts=()
+  for c in "${CAT_ORDER[@]}"; do parts+=("$c $(cat_score "$c")"); done
+  echo "CachyOS health: $SCORE/100 ($GRADE) [profile: $PROFILE]"
+  echo "$(IFS=' · '; echo "${parts[*]}")"
+  echo "${N_OK} ok, ${N_WARN} warn, ${N_FAIL} fail"
+  echo "measured with cachy-doctor v$VERSION  github.com/azorkai/cachy-doctor"
+}
+
+# --- output: pretty --------------------------------------------------------
+sym() {
+  case "$1" in
+    OK)   printf '%s' "${C_GRN}✔${C_RST}" ;;
+    WARN) printf '%s' "${C_YEL}⚠${C_RST}" ;;
+    FAIL) printf '%s' "${C_RED}✘${C_RST}" ;;
+    INFO) printf '%s' "${C_BLU}i${C_RST}" ;;
+    SKIP) printf '%s' "${C_DIM}·${C_RST}" ;;
+  esac
+}
+out_pretty() {
+  local SC bar bar_len=24 filled j cur i c
+  SC="$(score_color "$SCORE")"
+  filled=$(( SCORE * bar_len / 100 )); bar=""
+  for ((j=0;j<bar_len;j++)); do [[ $j -lt $filled ]] && bar+="█" || bar+="░"; done
+
+  echo
+  echo "  ${C_BOLD}${C_CYN}cachy-doctor${C_RST} ${C_DIM}v$VERSION${C_RST}  CachyOS performance health  ${C_DIM}[profile: ${PROFILE}]${C_RST}"
+  local deltatxt=""
+  [[ -n "$DELTA" && "$DELTA" != "0" ]] && deltatxt=" ${C_DIM}(${DELTA} since last run)${C_RST}"
+  echo "  ${SC}${bar}${C_RST}  ${C_BOLD}${SC}${SCORE}/100${C_RST}  ${C_DIM}(${GRADE})${C_RST}${deltatxt}"
+  echo "  ${C_GRN}${N_OK} ok${C_RST} ${C_DIM}·${C_RST} ${C_YEL}${N_WARN} warn${C_RST} ${C_DIM}·${C_RST} ${C_RED}${N_FAIL} fail${C_RST} ${C_DIM}· ${N_INFO} info${C_RST}"
+
+  # per category summary line
+  local catparts=()
+  for c in "${CAT_ORDER[@]}"; do
+    local cs; cs="$(cat_score "$c")"
+    [[ "$cs" == "n/a" ]] && continue
+    catparts+=("${c} ${cs}")
+  done
+  [[ ${#catparts[@]} -gt 0 ]] && echo "  ${C_DIM}$(IFS='  '; echo "${catparts[*]}")${C_RST}"
+
+  cur=""
+  for i in "${!R_NAME[@]}"; do
+    [[ "${R_STATUS[$i]}" == "SKIP" && $VERBOSE -eq 0 ]] && continue
+    if [[ "${R_CAT[$i]}" != "$cur" ]]; then
+      cur="${R_CAT[$i]}"
+      local cs; cs="$(cat_score "$cur")"
+      echo
+      if [[ "$cs" == "n/a" ]]; then
+        echo "  ${C_BOLD}${cur}${C_RST}"
+      else
+        echo "  ${C_BOLD}${cur}${C_RST} ${C_DIM}(${cs}/100)${C_RST}"
+      fi
+    fi
+    local tag=""
+    [[ "${R_SCOPE[$i]}" != "core" && "$(eff_weight "$i")" -eq 0 ]] && tag=" ${C_MAG}[${R_SCOPE[$i]}]${C_RST}"
+    printf '   %s %-26s %s%s\n' "$(sym "${R_STATUS[$i]}")" "${R_NAME[$i]}" "${C_DIM}${R_MSG[$i]}${C_RST}" "$tag"
+  done
+
+  # fixes
+  local fixes=()
+  for i in "${!R_NAME[@]}"; do
+    case "${R_STATUS[$i]}" in WARN|FAIL) [[ "$(eff_weight "$i")" -gt 0 && -n "${R_FIX[$i]}" ]] && fixes+=("${R_FIX[$i]}") ;; esac
+  done
+  if [[ ${#fixes[@]} -gt 0 ]]; then
+    echo
+    echo "  ${C_BOLD}Suggested fixes${C_RST} ${C_DIM}(or run: ${SELF} --fix)${C_RST}"
+    printf '%s\n' "${fixes[@]}" | awk '!seen[$0]++' | while IFS= read -r f; do
+      echo "   ${C_DIM}\$${C_RST} ${f}"
+    done
+  fi
+  echo
+}
+
+# --- dispatch --------------------------------------------------------------
+render() {
+  run_all_checks
+  compute_score
+  case "$MODE" in
+    score) read_delta; out_score; write_history ;;
+    json)  out_json ;;
+    share) out_share ;;
+    fix)   out_fix ;;
+    pretty) read_delta; out_pretty; write_history ;;
+  esac
+}
+
+if [[ "$WATCH" -eq 1 && "$MODE" == "pretty" ]]; then
+  while true; do
+    clear
+    render
+    sleep "$WATCH_SEC"
+  done
+else
+  render
+fi
