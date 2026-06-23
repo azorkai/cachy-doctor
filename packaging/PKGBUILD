@@ -1,6 +1,6 @@
 # Maintainer: azorkai <ayzorkam@gmail.com>
 pkgname=cachy-doctor
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="CachyOS performance health auditor: scores how well your install uses CachyOS optimizations"
 arch=('any')
